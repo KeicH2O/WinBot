@@ -824,12 +824,9 @@ const makeHtmlPage = () => {
   <header class="border-b border-zinc-800/80 bg-zinc-900/40 backdrop-blur-md sticky top-0 z-50">
     <div class="max-w-6xl mx-auto px-4 py-4 flex flex-col sm:flex-row items-center justify-between gap-4">
       <div class="flex items-center gap-3">
-        <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-sky-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-sky-500/20">
-          <span class="text-lg font-black text-white tracking-wider">WP</span>
-        </div>
         <div>
           <h1 class="text-lg font-bold tracking-tight text-zinc-100 flex items-center gap-2">
-            myWEBpc <span class="text-xs bg-sky-500/10 text-sky-400 border border-sky-500/20 px-2 py-0.5 rounded-full font-semibold">Web Hub</span>
+            KeicH2O <span class="text-xs bg-sky-500/10 text-sky-400 border border-sky-500/20 px-2 py-0.5 rounded-full font-semibold">Web Hub</span>
           </h1>
           <p class="text-xs text-zinc-400">Официальные загрузки с серверов Microsoft & Активация</p>
         </div>
@@ -1098,7 +1095,7 @@ const makeHtmlPage = () => {
     <section id="content-donate" class="tab-content hidden space-y-6">
       <div class="bg-zinc-900/60 border border-zinc-800/80 rounded-2xl p-6 space-y-6">
         <h2 class="text-xl font-bold text-zinc-100 flex items-center gap-2">
-          <span>💝</span> Поддержать проект myWEBpc
+          <span>💝</span> Поддержать проект KeicH2O
         </h2>
         <p class="text-sm text-zinc-400 leading-relaxed">
           Создание и поддержка этого веб-сервиса, а также оплата Deno Прокси серверов для бесперебойного обхода ограничений Microsoft, требуют затрат. Ваша поддержка в виде любой суммы помогает нам развивать сервис и держать его абсолютно бесплатным без надоедливой рекламы.
