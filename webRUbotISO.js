@@ -1,4 +1,4 @@
-// Unified Web logic for Cloudflare Worker
+// Unified Web logic for Cloudflare Worker & Deno Deploy
 // Ported from telegram bots: old-fire-e22d.js, komponent.js, windownloa.js
 
 const TTL_LANGS = 7 * 24 * 3600;
@@ -12,8 +12,8 @@ const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 const BH = {
   "User-Agent": UA,
-  "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-  "Accept-Language": "en-US,en;q=0.9",
+  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
   "DNT": "1",
   "Connection": "keep-alive",
   "Upgrade-Insecure-Requests": "1",
@@ -29,7 +29,7 @@ const BH = {
 const AH = {
   "User-Agent": UA,
   "Accept": "application/json, text/plain, */*",
-  "Accept-Language": "en-US,en;q=0.9",
+  "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
   "DNT": "1",
   "Connection": "keep-alive",
   "Sec-Fetch-Dest": "empty",
@@ -399,17 +399,33 @@ class CookieJar {
     this.cookies = new Map();
   }
   collect(response) {
-    this.collectRaw(response.headers.get("set-cookie"));
+    if (!response || !response.headers) return;
+    if (typeof response.headers.getSetCookie === "function") {
+      for (const h of response.headers.getSetCookie()) {
+        this.collectRaw(h);
+      }
+    } else {
+      this.collectRaw(response.headers.get("set-cookie"));
+    }
   }
   collectRaw(raw) {
     if (!raw) return;
-    for (const entry of raw.split(/,\s*(?=[A-Za-z_][^=]+=)/)) {
-      const pair = entry.split(";")[0].trim();
-      const eq = pair.indexOf("=");
-      if (eq > 0) {
-        const name = pair.slice(0, eq).trim();
-        const val = pair.slice(eq + 1).trim();
-        if (name) this.cookies.set(name, val);
+    const headers = Array.isArray(raw) ? raw : [raw];
+    for (const h of headers) {
+      if (!h) continue;
+      // Split on commas that are followed by key=val, avoiding HTTP date strings (e.g. Expires=Mon, 25 Aug 2026)
+      const entries = h.split(/,\s*(?=[A-Za-z0-9_\-%]+=[^;])/);
+      for (const entry of entries) {
+        const pair = entry.split(";")[0].trim();
+        const eq = pair.indexOf("=");
+        if (eq > 0) {
+          const name = pair.slice(0, eq).trim();
+          const val = pair.slice(eq + 1).trim();
+          const reserved = ["expires", "max-age", "path", "domain", "samesite", "secure", "httponly"];
+          if (name && !reserved.includes(name.toLowerCase())) {
+            this.cookies.set(name, val);
+          }
+        }
       }
     }
   }
@@ -421,8 +437,18 @@ class CookieJar {
   }
 }
 
+function getEnvVar(env, key) {
+  if (env && env[key]) return env[key];
+  if (typeof Deno !== "undefined" && Deno.env && Deno.env.get) return Deno.env.get(key) || "";
+  if (typeof process !== "undefined" && process.env) return process.env[key] || "";
+  return "";
+}
+
 async function doFetch(url, init, viaProxy, env) {
-  if (!viaProxy || !env.DENO_PROXY_URL) {
+  const proxyUrl = getEnvVar(env, "DENO_PROXY_URL");
+  const proxySecret = getEnvVar(env, "DENO_PROXY_SECRET");
+
+  if (!viaProxy || !proxyUrl) {
     const r = await fetch(url, {
       method: init.method || "GET",
       headers: init.headers,
@@ -430,36 +456,61 @@ async function doFetch(url, init, viaProxy, env) {
       signal: AbortSignal.timeout(15000)
     });
     const text = await r.text().catch(() => "");
-    return { status: r.status, location: r.headers.get("location"), setCookie: r.headers.get("set-cookie"), text };
+    return {
+      status: r.status,
+      location: r.headers.get("location"),
+      setCookie: typeof r.headers.getSetCookie === "function" ? r.headers.getSetCookie() : r.headers.get("set-cookie"),
+      text
+    };
   }
 
-  const resp = await fetch(env.DENO_PROXY_URL, {
+  const resp = await fetch(proxyUrl, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Proxy-Secret": env.DENO_PROXY_SECRET || "" },
-    body: JSON.stringify({ url, method: init.method || "GET", headers: init.headers || {}, redirect: init.redirect || "follow" }),
+    headers: {
+      "Content-Type": "application/json",
+      "X-Proxy-Secret": proxySecret || ""
+    },
+    body: JSON.stringify({
+      url,
+      method: init.method || "GET",
+      headers: init.headers || {},
+      redirect: init.redirect || "follow"
+    }),
     signal: AbortSignal.timeout(20000)
   });
+
   if (!resp.ok) throw new Error(`PROXY_HTTP_${resp.status}`);
   const data = await resp.json();
   if (data.error) throw new Error(`PROXY_ERROR: ${data.error}`);
-  return { status: data.status, location: data.location, setCookie: data.setCookie, text: data.body };
+  return {
+    status: data.status,
+    location: data.location,
+    setCookie: data.setCookie,
+    text: data.body
+  };
 }
 
 async function shouldSkipDirect(kv) {
   if (!kv) return false;
-  return await kv.get("proxy_required") === "1";
+  try {
+    return (await kv.get("proxy_required")) === "1";
+  } catch {
+    return false;
+  }
 }
 
 async function markProxyRequired(kv) {
   if (!kv) return;
-  await kv.put("proxy_required", "1", { expirationTtl: 600 });
+  try {
+    await kv.put("proxy_required", "1", { expirationTtl: 600 });
+  } catch {}
 }
 
 async function kvGet(kv, key, ttl) {
   if (!kv) return null;
-  const raw = await kv.get(key);
-  if (!raw) return null;
   try {
+    const raw = await kv.get(key);
+    if (!raw) return null;
     const entry = JSON.parse(raw);
     if (Math.floor(Date.now() / 1000) - entry.created_at > ttl) return null;
     return { data: entry.data, created_at: entry.created_at };
@@ -470,8 +521,10 @@ async function kvGet(kv, key, ttl) {
 
 async function kvSet(kv, key, value, ttl) {
   if (!kv) return;
-  const entry = { data: value, created_at: Math.floor(Date.now() / 1000) };
-  await kv.put(key, JSON.stringify(entry), { expirationTtl: ttl });
+  try {
+    const entry = { data: value, created_at: Math.floor(Date.now() / 1000) };
+    await kv.put(key, JSON.stringify(entry), { expirationTtl: ttl });
+  } catch {}
 }
 
 async function preVisit(url, jar, viaProxy, env) {
@@ -549,15 +602,23 @@ async function ovdf(sid, jar, viaProxy, env) {
 }
 
 function isSentinelBlock(text) {
-  const t = text.toLowerCase();
-  return t.includes("715-123130") || t.includes("sentinel");
+  if (!text) return false;
+  const t = String(text).toLowerCase();
+  return (
+    t.includes("715-123130") ||
+    t.includes("sentinel") ||
+    t.includes("unable to complete your request") ||
+    t.includes("we are unable to complete your request at this time")
+  );
 }
 
 function parseApiResp(body) {
   if (isSentinelBlock(body)) throw new Error("BLOCKED_715");
   if (!body || body.trim().length === 0) throw new Error("EMPTY_RESPONSE");
   const t = body.trim();
-  if (t.startsWith("<")) throw new Error(`HTML_RESPONSE: ${body.replace(/<[^>]+>/g, " ").trim().slice(0, 200)}`);
+  if (t.startsWith("<")) {
+    throw new Error(`HTML_RESPONSE: ${body.replace(/<[^>]+>/g, " ").trim().slice(0, 200)}`);
+  }
   try {
     const p = JSON.parse(body);
     if (typeof p === "object" && p !== null) return p;
@@ -570,7 +631,7 @@ async function fetchLanguagesImpl(vi, editionIds, viaProxy, env) {
   const langs = {};
   const jar = new CookieJar();
   await preVisit(referer, jar, viaProxy, env);
-  await new Promise((r) => setTimeout(r, 1000 + Math.random() * 1000));
+  await new Promise((r) => setTimeout(r, 800 + Math.random() * 800));
   for (let si = 0; si < editionIds.length; si++) {
     const sid = crypto.randomUUID();
     await whitelist(sid, jar, viaProxy, env);
@@ -581,7 +642,7 @@ async function fetchLanguagesImpl(vi, editionIds, viaProxy, env) {
     let data = null;
     let lastErr = "";
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, 2000));
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
       try {
         const resp = await doFetch(apiUrl, { headers: reqH }, viaProxy, env);
         data = parseApiResp(resp.text);
@@ -609,7 +670,7 @@ async function fetchLanguagesImpl(vi, editionIds, viaProxy, env) {
       if (!langs[lg]) langs[lg] = { display: String(sku["LocalizedLanguage"]), data: [] };
       langs[lg].data.push({ session_id: sid, sku_id: String(sku["Id"]) });
     }
-    if (si < editionIds.length - 1) await new Promise((r) => setTimeout(r, 500 + Math.random() * 500));
+    if (si < editionIds.length - 1) await new Promise((r) => setTimeout(r, 400 + Math.random() * 400));
   }
   const result = Object.entries(langs).map(([k, v]) => ({ display: v.display, name: k, data: v.data }));
   if (!result.length) throw new Error("EMPTY_LANGUAGES");
@@ -621,15 +682,16 @@ async function fetchLanguages(kv, vi, editionIds, env) {
   const cached = await kvGet(kv, ck, TTL_LANGS);
   if (cached) return cached.data;
   const skipDirect = await shouldSkipDirect(kv);
+  const proxyUrl = getEnvVar(env, "DENO_PROXY_URL");
   let result;
-  if (skipDirect && env.DENO_PROXY_URL) {
+  if (skipDirect && proxyUrl) {
     result = await fetchLanguagesImpl(vi, editionIds, true, env);
   } else {
     try {
       result = await fetchLanguagesImpl(vi, editionIds, false, env);
     } catch (e) {
-      if (String(e).includes("BLOCKED_715") && env.DENO_PROXY_URL) {
-        console.error("[PROXY] Sentinel-блок на прямом запросе языков, переключаюсь на Deno...");
+      if (String(e).includes("BLOCKED_715") && proxyUrl) {
+        console.error("[PROXY] Sentinel-блок на прямом запросе языков, переключаюсь на Прокси...");
         await markProxyRequired(kv);
         result = await fetchLanguagesImpl(vi, editionIds, true, env);
       } else {
@@ -658,7 +720,7 @@ async function fetchLinksFromMSImpl(vi, editionIds, lang, viaProxy, env) {
     const skuUrl = `https://www.microsoft.com/software-download-connector/api/getskuinformationbyproductedition?profile=${PROFILE_ID}&productEditionId=${eid}&SKU=undefined&friendlyFileName=undefined&Locale=${LOCALE}&sessionID=${sid}`;
     let skuId = null;
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, 2000));
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
       try {
         const r = await doFetch(skuUrl, { headers: apiH }, viaProxy, env);
         const data = parseApiResp(r.text);
@@ -688,7 +750,7 @@ async function fetchLinksFromMSImpl(vi, editionIds, lang, viaProxy, env) {
     if (jar.has()) apiH["Cookie"] = jar.header();
     const dlUrl = `https://www.microsoft.com/software-download-connector/api/GetProductDownloadLinksBySku?profile=${PROFILE_ID}&productEditionId=undefined&SKU=${skuId}&friendlyFileName=undefined&Locale=${LOCALE}&sessionID=${sid}`;
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, 2000));
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
       try {
         const r = await doFetch(dlUrl, { headers: apiH }, viaProxy, env);
         const data = parseApiResp(r.text);
@@ -710,7 +772,7 @@ async function fetchLinksFromMSImpl(vi, editionIds, lang, viaProxy, env) {
         lastErr = msg;
       }
     }
-    if (eid < editionIds.length - 1) await new Promise((r) => setTimeout(r, 600 + Math.random() * 600));
+    if (eid < editionIds.length - 1) await new Promise((r) => setTimeout(r, 500 + Math.random() * 500));
   }
   if (!links.length) throw new Error(lastErr || "EMPTY_LINKS");
   links.sort((a, b2) => ["x64", "x86", "ARM64"].indexOf(a.arch) - ["x64", "x86", "ARM64"].indexOf(b2.arch));
@@ -719,15 +781,16 @@ async function fetchLinksFromMSImpl(vi, editionIds, lang, viaProxy, env) {
 
 async function fetchLinksFromMS(kv, vi, editionIds, lang, ck, env) {
   const skipDirect = await shouldSkipDirect(kv);
+  const proxyUrl = getEnvVar(env, "DENO_PROXY_URL");
   let links;
-  if (skipDirect && env.DENO_PROXY_URL) {
+  if (skipDirect && proxyUrl) {
     links = await fetchLinksFromMSImpl(vi, editionIds, lang, true, env);
   } else {
     try {
       links = await fetchLinksFromMSImpl(vi, editionIds, lang, false, env);
     } catch (e) {
-      if (String(e).includes("BLOCKED_715") && env.DENO_PROXY_URL) {
-        console.error("[PROXY] Sentinel-блок на прямом запросе ссылок, переключаюсь на Deno...");
+      if (String(e).includes("BLOCKED_715") && proxyUrl) {
+        console.error("[PROXY] Sentinel-блок на прямом запросе ссылок, переключаюсь на Прокси...");
         await markProxyRequired(kv);
         links = await fetchLinksFromMSImpl(vi, editionIds, lang, true, env);
       } else {
@@ -745,7 +808,7 @@ async function fetchLinks(kv, vi, ri, ei, lang, ctx, env) {
   const cached = await kvGet(kv, ck, TTL_LINKS);
   if (cached) {
     const age = Math.floor(Date.now() / 1000) - cached.created_at;
-    if (ctx && age > TTL_LINKS - BGRefreshThreshold) {
+    if (ctx && ctx.waitUntil && age > TTL_LINKS - BGRefreshThreshold) {
       const editionIds2 = WIN_VERSIONS[vi].releases[ri].editions[ei].ids;
       ctx.waitUntil(fetchLinksFromMS(kv, vi, editionIds2, lang, ck, env));
     }
@@ -763,10 +826,10 @@ const DONATE_TEXT_HTML = `
       Оплатить через YooMoney
     </a>
   </div>
-  
+
   <div class="space-y-3">
     <h4 class="font-semibold text-zinc-300">🪙 Криптовалюты</h4>
-    
+
     <div class="p-3 bg-zinc-800/50 border border-zinc-700/50 rounded-xl space-y-1">
       <div class="text-xs text-zinc-400 font-medium">TON Блокчейн (TON, Notcoin, USDT, Dogs и др.):</div>
       <div class="flex items-center justify-between gap-2">
@@ -802,7 +865,6 @@ const DONATE_TEXT_HTML = `
 </div>
 `;
 
-// Server-side string concatenation to avoid nested templates syntax issues
 const makeHtmlPage = () => {
   let html = `<!DOCTYPE html>
 <html lang="ru">
@@ -813,9 +875,7 @@ const makeHtmlPage = () => {
   <script src="https://cdn.tailwindcss.com"></script>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
-    body {
-      font-family: 'Inter', sans-serif;
-    }
+    body { font-family: 'Inter', sans-serif; }
   </style>
 </head>
 <body class="bg-gradient-to-br from-zinc-950 via-zinc-900 to-zinc-950 text-zinc-100 min-h-screen selection:bg-sky-500 selection:text-white">
@@ -849,7 +909,7 @@ const makeHtmlPage = () => {
       <div class="absolute -right-16 -bottom-16 w-48 h-48 bg-sky-500/10 rounded-full blur-3xl"></div>
       <h3 class="text-xl font-bold text-sky-400 mb-2">Официальные ISO образы напрямую от Microsoft</h3>
       <p class="text-sm text-zinc-300 max-w-3xl leading-relaxed">
-        Больше не нужно использовать Telegram-боты для скачивания Windows и Office! Мы объединили всю логику получения временных ссылок в этом веб-интерфейсе. Все ссылки генерируются на лету непосредственно с серверов Microsoft и действуют в течение 24 часов.
+        Все ссылки генерируются на лету непосредственно с серверов Microsoft и действуют в течение 24 часов.
       </p>
     </div>
   </section>
@@ -880,7 +940,7 @@ const makeHtmlPage = () => {
         <h2 class="text-lg font-bold text-zinc-100 flex items-center gap-2">
           <span>💿</span> Получение ссылок Windows 10 / 11 ISO
         </h2>
-        
+
         <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
           <!-- Step 1: Version Selection -->
           <div class="space-y-2">
@@ -936,7 +996,7 @@ const makeHtmlPage = () => {
           </div>
         </div>
 
-        <div id="error-message-box" class="p-4 bg-rose-500/10 border border-rose-500/20 text-rose-400 rounded-xl text-sm hidden">
+        <div id="error-message-box" class="p-4 bg-rose-500/10 border border-rose-500/20 text-rose-400 rounded-xl text-sm hidden space-y-2">
           <!-- Populated if MS blocked IP or API failed -->
         </div>
       </div>
@@ -990,7 +1050,7 @@ const makeHtmlPage = () => {
           <span>🧩</span> Системные компоненты Windows
         </h2>
         <p class="text-sm text-zinc-400">
-          Сборник необходимых библиотек и системных пакетов .NET, C++ Redistributable и DirectX, без которых запуск большинства программ и игр на Windows невозможен.
+          Сборник необходимых библиотек и системных пакетов .NET, C++ Redistributable и DirectX.
         </p>
 
         <!-- Sub Tabs inside Components -->
@@ -1023,7 +1083,7 @@ const makeHtmlPage = () => {
           <span>🔑</span> Моментальная активация Windows / Office прямо на странице
         </h2>
         <p class="text-sm text-zinc-400 leading-relaxed">
-          Вам больше не нужно переходить по сомнительным ссылкам в Telegram для получения активаторов. Ниже представлены официальные, чистые с открытым исходным кодом решения, одобренные миллионами системных администраторов по всему миру.
+          Официальные решения с открытым исходным кодом.
         </p>
 
         <!-- Script 1: MAS (Microsoft Activation Scripts) -->
@@ -1042,7 +1102,7 @@ const makeHtmlPage = () => {
             <ol class="text-xs text-zinc-300 list-decimal pl-5 space-y-1">
               <li>Нажмите правой кнопкой мыши по меню «Пуск» и выберите <b>PowerShell</b> или <b>Терминал (Администратор)</b>.</li>
               <li>Скопируйте команду ниже, вставьте её в консоль и нажмите <b>Enter</b>.</li>
-              <li>В открывшемся интерактивном меню выберите нужный пункт (например, 1 — для активации Windows навсегда, 2 — для активации Office).</li>
+              <li>В открывшемся интерактивном меню выберите нужный пункт (напр., 1 — для активации Windows навсегда, 2 — для Office).</li>
             </ol>
           </div>
           <div class="flex items-center justify-between gap-3 bg-zinc-900 p-3 rounded-lg border border-zinc-800 font-mono text-sm overflow-x-auto">
@@ -1060,7 +1120,6 @@ const makeHtmlPage = () => {
             Для корпоративных сетей или классической активации через встроенный инструмент Windows «slmgr».
           </p>
           <div class="space-y-3">
-            <!-- Win Pro Key -->
             <div class="space-y-1">
               <div class="text-xs text-zinc-400">Шаг 1: Установка KMS ключа (на примере Windows 10/11 Pro)</div>
               <div class="flex items-center justify-between gap-3 bg-zinc-900 p-2.5 rounded-lg border border-zinc-800 font-mono text-xs">
@@ -1069,7 +1128,6 @@ const makeHtmlPage = () => {
               </div>
             </div>
 
-            <!-- Server Setting -->
             <div class="space-y-1">
               <div class="text-xs text-zinc-400">Шаг 2: Указание KMS сервера</div>
               <div class="flex items-center justify-between gap-3 bg-zinc-900 p-2.5 rounded-lg border border-zinc-800 font-mono text-xs">
@@ -1078,7 +1136,6 @@ const makeHtmlPage = () => {
               </div>
             </div>
 
-            <!-- ATO -->
             <div class="space-y-1">
               <div class="text-xs text-zinc-400">Шаг 3: Выполнение активации</div>
               <div class="flex items-center justify-between gap-3 bg-zinc-900 p-2.5 rounded-lg border border-zinc-800 font-mono text-xs">
@@ -1098,11 +1155,11 @@ const makeHtmlPage = () => {
           <span>💝</span> Поддержать проект KeicH2O
         </h2>
         <p class="text-sm text-zinc-400 leading-relaxed">
-          Создание и поддержка этого веб-сервиса, а также оплата Deno Прокси серверов для бесперебойного обхода ограничений Microsoft, требуют затрат. Ваша поддержка в виде любой суммы помогает нам развивать сервис и держать его абсолютно бесплатным без надоедливой рекламы.
+          Создание и поддержка этого веб-сервиса, а также оплата Прокси серверов для бесперебойного обхода ограничений Microsoft, требуют затрат.
         </p>
-        
+
         <div id="donate-addresses-box">
-          <!-- Filled dynamically with cryptocurrency and YoMoney links -->
+          <!-- Filled dynamically -->
         </div>
       </div>
     </section>
@@ -1121,13 +1178,11 @@ const makeHtmlPage = () => {
   </footer>
 
   <script>
-    // State storage - Evaluated Server-side
     const WIN_VERSIONS = ${JSON.stringify(WIN_VERSIONS)};
     const STATIC_SOFT = ${JSON.stringify(STATIC)};
     const COMPONENTS = ${JSON.stringify(COMPONENTS)};
     const DONATE_HTML = ${JSON.stringify(DONATE_TEXT_HTML)};
 
-    // Initialize static list outputs on load
     document.addEventListener("DOMContentLoaded", () => {
       renderStaticList("server", "server-list");
       renderStaticList("mct", "mct-list");
@@ -1137,7 +1192,6 @@ const makeHtmlPage = () => {
       switchSubTab("msvc");
     });
 
-    // Copy to clipboard helper
     function copyText(text, btn) {
       navigator.clipboard.writeText(text).then(() => {
         const oldText = btn.innerText;
@@ -1150,26 +1204,21 @@ const makeHtmlPage = () => {
       });
     }
 
-    // Switch major tab
     function switchTab(tabId) {
-      // Hide all tabs
       document.querySelectorAll(".tab-content").forEach(el => el.classList.add("hidden"));
       document.querySelectorAll(".tab-content").forEach(el => el.classList.remove("block"));
-      
-      // Deactivate all tab buttons
+
       document.querySelectorAll("[id^='tab-']").forEach(btn => {
         btn.classList.remove("bg-sky-600", "text-white", "shadow-lg", "shadow-sky-600/20");
         btn.classList.add("text-zinc-400", "hover:text-zinc-200", "hover:bg-zinc-800/50");
       });
 
-      // Show current tab
       const target = document.getElementById("content-" + tabId);
       if (target) {
         target.classList.remove("hidden");
         target.classList.add("block");
       }
 
-      // Activate tab button
       const activeBtn = document.getElementById("tab-" + tabId);
       if (activeBtn) {
         activeBtn.classList.add("bg-sky-600", "text-white", "shadow-lg", "shadow-sky-600/20");
@@ -1177,11 +1226,10 @@ const makeHtmlPage = () => {
       }
     }
 
-    // Render static download links
     function renderStaticList(category, targetId, grid = false) {
       const container = document.getElementById(targetId);
       if (!container) return;
-      
+
       const categoryData = STATIC_SOFT[category];
       if (!categoryData) return;
 
@@ -1213,9 +1261,7 @@ const makeHtmlPage = () => {
       container.innerHTML = html;
     }
 
-    // Switch components sub-tab
     function switchSubTab(subTabId) {
-      // Toggle button styles
       document.querySelectorAll("[id^='subtab-']").forEach(btn => {
         btn.classList.remove("bg-zinc-800", "text-sky-400");
         btn.classList.add("text-zinc-400", "hover:bg-zinc-800");
@@ -1227,7 +1273,6 @@ const makeHtmlPage = () => {
         activeBtn.classList.remove("text-zinc-400", "hover:bg-zinc-800");
       }
 
-      // Render components lists
       const container = document.getElementById("components-list-container");
       if (!container) return;
 
@@ -1250,14 +1295,33 @@ const makeHtmlPage = () => {
       container.innerHTML = html;
     }
 
-    // Dynamic ISO Select Events
+    function renderErrorNotice(errMessage) {
+      const isSentinel = errMessage.includes("715") || errMessage.includes("BLOCKED_715") || errMessage.toLowerCase().includes("sentinel");
+      if (isSentinel) {
+        return '<div class="space-y-2">' +
+          '<div class="font-bold text-rose-300 text-base flex items-center gap-2">⚠️ Блокировка Microsoft (Sentinel / Ошибка 715-123130)</div>' +
+          '<p class="text-xs text-zinc-300 leading-relaxed">' +
+            'Microsoft временно заблокировал IP-адрес сервера из-за использования облачной сети или частого обращения (VPN/Proxy/Cloud IP ban).' +
+          '</p>' +
+          '<div class="bg-zinc-900/90 p-3 rounded-lg border border-zinc-800 space-y-1.5 text-xs text-zinc-300">' +
+            '<div class="font-semibold text-sky-400">Как исправить и получить ISO:</div>' +
+            '<ul class="list-disc pl-4 space-y-1 text-zinc-400">' +
+              '<li>Если у вас настроен <b>DENO_PROXY_URL</b> в переменных окружения, убедитесь, что прокси-сервер доступен.</li>' +
+              '<li>Попробуйте обновить страницу и повторить запрос через 1-2 минуты.</li>' +
+              '<li>Используйте вкладку <b>Media Creation Tool (MCT)</b> или <b>Windows Server</b> для прямого скачивания без генерации токена.</li>' +
+            '</ul>' +
+          '</div>' +
+        '</div>';
+      }
+      return '<div class="font-bold mb-1">Ошибка подключения к серверам Microsoft:</div><div>' + errMessage + '</div>';
+    }
+
     function onVersionChange() {
       const vIdx = document.getElementById("win-version").value;
       const releaseSelect = document.getElementById("win-release");
       const editionSelect = document.getElementById("win-edition");
       const area = document.getElementById("dynamic-download-area");
-      
-      // Reset dependent select elements
+
       releaseSelect.innerHTML = '<option value="">-- Выберите релиз --</option>';
       editionSelect.innerHTML = '<option value="">-- Сначала выберите релиз --</option>';
       releaseSelect.disabled = true;
@@ -1274,7 +1338,7 @@ const makeHtmlPage = () => {
         opt.innerText = r.label;
         releaseSelect.appendChild(opt);
       });
-      
+
       releaseSelect.disabled = false;
       releaseSelect.className = "w-full bg-zinc-800/80 border border-zinc-700 rounded-xl px-4 py-3 text-zinc-100 focus:outline-none focus:ring-2 focus:ring-sky-500 transition";
     }
@@ -1331,11 +1395,10 @@ const makeHtmlPage = () => {
           throw new Error(text || "Не удалось загрузить языки");
         }
         const langs = await res.json();
-        
+
         const langSelect = document.getElementById("win-language");
         langSelect.innerHTML = "";
 
-        // Sort languages so Russian is first if available
         langs.sort((a, b) => {
           const aRu = a.name.toLowerCase() === 'russian' || a.display.toLowerCase().includes('russian');
           const bRu = b.name.toLowerCase() === 'russian' || b.display.toLowerCase().includes('russian');
@@ -1349,14 +1412,11 @@ const makeHtmlPage = () => {
           langSelect.appendChild(opt);
         });
 
-        // Trigger dynamic download links fetch
         onLanguageChange();
       } catch (e) {
         area.classList.add("hidden");
         errBox.classList.remove("hidden");
-        errBox.innerHTML = '<div class="font-bold mb-1">Ошибка подключения к серверам Microsoft:</div>' +
-          '<div>' + e.message + '</div>' +
-          '<div class="text-xs text-zinc-400 mt-2">Microsoft часто блокирует облачные IP адреса (ошибка Sentinel 715). Попробуйте подождать 1-2 минуты или воспользоваться ручным скачиванием.</div>';
+        errBox.innerHTML = renderErrorNotice(e.message);
       }
     }
 
@@ -1381,7 +1441,7 @@ const makeHtmlPage = () => {
           throw new Error(text || "Не удалось сгенерировать ссылки");
         }
         const data = await res.json();
-        
+
         let html = '';
         data.links.forEach(link => {
           html += '<div class="flex flex-col items-center gap-1.5 bg-zinc-900/80 px-4 py-2.5 rounded-xl border border-zinc-800">';
@@ -1393,8 +1453,7 @@ const makeHtmlPage = () => {
       } catch (e) {
         linksContainer.innerHTML = "";
         errBox.classList.remove("hidden");
-        errBox.innerHTML = '<div class="font-bold mb-1">Ошибка получения ссылок:</div>' +
-          '<div>' + e.message + '</div>';
+        errBox.innerHTML = renderErrorNotice(e.message);
       }
     }
   </script>
@@ -1404,8 +1463,8 @@ const makeHtmlPage = () => {
   return html;
 };
 
-export default {
-  async fetch(request, env, ctx) {
+const handler = {
+  async fetch(request, env = {}, ctx = {}) {
     const url = new URL(request.url);
 
     // Serve Frontend
@@ -1415,9 +1474,9 @@ export default {
       });
     }
 
-    // Health / test
+    // Health check endpoint
     if (url.pathname === "/health") {
-      return new Response("OK");
+      return new Response("OK", { status: 200 });
     }
 
     // API: Languages list
@@ -1455,7 +1514,7 @@ export default {
         }
 
         const langs = await fetchLanguages(env.CACHE, vi, edition.ids, env);
-        const targetLang = langs.find(l => l.name.toLowerCase() === langName.toLowerCase()) || langs[0];
+        const targetLang = langs.find((l) => l.name.toLowerCase() === langName.toLowerCase()) || langs[0];
         if (!targetLang) {
           return new Response("Language not found", { status: 404 });
         }
@@ -1472,3 +1531,15 @@ export default {
     return new Response("Not Found", { status: 404 });
   }
 };
+
+// Standalone Deno server support (Listening on http://0.0.0.0:8000/ or Deno Deploy)
+if (typeof Deno !== "undefined" && Deno.serve) {
+  const envVars = typeof Deno.env !== "undefined" ? Deno.env.toObject() : {};
+  Deno.serve({ port: 8000, hostname: "0.0.0.0" }, (req) =>
+    handler.fetch(req, envVars, {
+      waitUntil: (p) => Promise.resolve(p).catch((err) => console.error("BG Task Error:", err))
+    })
+  );
+}
+
+export default handler;
